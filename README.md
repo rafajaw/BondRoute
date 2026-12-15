@@ -539,6 +539,8 @@ Protocols implement `BondRoute_get_signing_info()` to provide human-readable sig
 
 This is optional. If not implemented, wallets display the default calldata hash.
 
+**If you implement it:** the returned `struct_hash` MUST commit to every byte of `call`: two different `call` values must never produce the same `struct_hash`. `abi.decode` ignores trailing bytes, so re-encode the decoded arguments and revert unless they equal `call` (see the example in `BondRouteProtected.sol`).
+
 ---
 
 ## Composability
@@ -664,7 +666,7 @@ Same address on every chain — deterministic CREATE2 deployment. Immutable. Req
 
 **BondRoute has not been audited by a major auditing firm.** It has been designed with a strong security focus and best practices, and has undergone public adversarial review. The deployed bytecode is immutable — what you verify is what runs.
 
-**Responsible disclosure:** security@bondroute.xyz — see [SECURITY.md](SECURITY.md) for details and bounty information.
+**Responsible disclosure:** dm@rafaelwerlang.com — see [SECURITY.md](SECURITY.md) for details and known limitations.
 
 ---
 

@@ -589,7 +589,9 @@ abstract contract BondRouteProtected is IBondRouteProtected {
      * @return struct_hash EIP-712 hash of your call type (the inner type, not outer ExecuteBondAs)
      * @return TokenAmount_offset Byte offset where `TokenAmount(address token,uint256 amount)` starts in `typed_string`
      *
-     * @dev This affects signing UX only. Does NOT affect execution, validation, or security.
+     * @dev *SECURITY* - `struct_hash` MUST commit to every byte of `call`: two different `call` values must never produce
+     *      the same `struct_hash`. Otherwise one signature authorizes several calls (e.g. `abi.decode` ignores trailing bytes,
+     *      so `call` with appended bytes would hash the same). Re-encode the decoded arguments and compare with `call`.
      * @dev Override to display human-readable parameters in wallets.
      *
      * @dev Example for a swap(address tokenOut, uint256 minAmountOut) function:
@@ -603,6 +605,8 @@ abstract contract BondRouteProtected is IBondRouteProtected {
      *          if(  bytes4(call) != this.swap.selector  )  revert UnsupportedCall( );
      *
      *          ( address tokenOut, uint256 minAmountOut )  =  abi.decode( call[4:], (address, uint256) );
+     *          if(  keccak256(call) != keccak256(abi.encodeWithSelector(this.swap.selector, tokenOut, minAmountOut))  )  revert UnsupportedCall( );  // Injective: no trailing bytes.
+     *
      *          bytes32 struct_hash  =  keccak256( abi.encode(
      *              keccak256("Swap(address tokenOut,uint256 minAmountOut)"),
      *              tokenOut,

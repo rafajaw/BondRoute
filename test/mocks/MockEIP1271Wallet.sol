@@ -3,6 +3,9 @@ pragma solidity ^0.8.30;
 
 import { SignatureValidator } from "@BondRoute/utils/SignatureValidator.sol";
 
+// *NOTE*  -  Test-only. Validates the bare hash against `owner` on purpose (no ERC-7739 address binding), so the same
+//            signature is valid for this wallet and for `owner`. Real smart accounts used with `execute_bond_as()`
+//            MUST implement ERC-7739 replay-safe signatures.
 contract MockEIP1271Wallet {
 
     address public owner;

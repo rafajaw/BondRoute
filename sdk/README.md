@@ -205,6 +205,10 @@ The relayer creates the bond and pays execution gas. If the stake is native, `cr
 
 `bond.sign_execution( )` prefers typed-data signing using BondRoute's `__OFF_CHAIN__get_signing_info( ... )`. For custom protocol types that mirror calldata args, the SDK parses the type string and decodes calldata into the typed-data message. `bond.get_signing_info( )` and `bond.build_execution_typed_data( )` are available for advanced wallet UX.
 
+Protocols that implement `BondRoute_get_signing_info( )`: the returned `struct_hash` MUST commit to every byte of `call`: two different `call` values must never produce the same `struct_hash` (re-encode the decoded arguments and revert unless they equal `call`).
+
+`execute_as( )` with an EIP-1271 signer requires an ERC-7739 (replay-safe) smart account. The signed `ExecuteBondAs` struct does not include the user address, so a wallet that validates the bare digest against its owner key accepts the same signature for every account that key controls.
+
 ## API surface
 
 ### `BondRoute`

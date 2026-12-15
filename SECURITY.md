@@ -4,23 +4,17 @@
 
 ## Responsible Disclosure
 
-**Reporting:** security@bondroute.xyz
+**Reporting:** dm@rafaelwerlang.com
 
 Please include a proof-of-concept or minimal reproduction where applicable.
 
-All valid submissions acknowledged and credited.
+There is no paid bounty program at this time. Valid reports are credited publicly.
 
-## Bounty
+## Known limitations
 
-We offer bounties for responsibly disclosed vulnerabilities:
+- **Smart-account signatures must be replay-safe (ERC-7739).** The `ExecuteBondAs` struct signed for `execute_bond_as()` intentionally does not include `user`. An ERC-1271 wallet that validates the bare digest against its owner key, without binding its own address, accepts the same signature for every account that key controls: each such account holding a bond with identical execution data can be made to execute it once, exactly as committed. Wallets implementing ERC-7739 are not affected.
+- **Custom signing info must be injective.** An integrator overriding `BondRoute_get_signing_info()` MUST return a `struct_hash` that commits to every byte of `call`. The default implementation signs `keccak256(call)` and is not affected.
 
-| Severity | Reward |
-|----------|--------|
-| Critical | up to $20,000 |
-| High | up to $10,000 |
+## Acknowledgments
 
-**What qualifies:**
-- Loss of user funds
-- Loss of stake funds
-- Bypass of commit-reveal protection
-- Griefing vectors with material impact
+- fuddleyu (https://github.com/benelatuit) — EIP-712 signature-binding report, December 2026.

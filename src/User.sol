@@ -160,6 +160,12 @@ abstract contract User is Signing {
      *      - Fundings are pulled from `user`, not `msg.sender`
      *      - ALL refunds (stake + unused native) always go to `user`
      *
+     * @dev *SECURITY* - SIGNATURE BINDING:
+     *      - The signed `ExecuteBondAs` struct intentionally does NOT include `user` (see `TYPE_STRING_EXECUTE_BOND_AS`)
+     *      - Smart accounts (`is_eip1271 = true`) MUST be ERC-7739 (replay-safe) wallets that bind their own address
+     *      - A wallet that checks the bare digest against an owner key accepts the same signature for every account
+     *        that key controls, so each such account holding a matching bond can be made to execute it once
+     *
      * @dev EMITTED EVENTS:
      *      - All events from `execute_bond()` apply
      *

@@ -59,6 +59,11 @@ string constant EIP712_DOMAIN_NAME                      =   "BondRoute";
 string constant EIP712_DOMAIN_VERSION                   =   "1";
 
 // Default ExecuteBondAs type - uses generic `calldata_hash` when integrator doesn't provide custom types.
+//
+// *SECURITY*  -  The struct intentionally does NOT bind `user`: the signer is bound by signature recovery (ECDSA) or by the
+//                signing account itself (EIP-1271). Smart accounts MUST be ERC-7739 (replay-safe) wallets, which bind their
+//                own address into the signed hash. A wallet that validates the bare digest against an owner key lets one
+//                signature authorize the same execution for every account that key controls.
 string  constant TYPE_STRING_EXECUTE_BOND_AS            =   "ExecuteBondAs(TokenAmount[] fundings,TokenAmount stake,uint256 salt,address protocol,bytes32 calldata_hash)TokenAmount(address token,uint256 amount)";
 bytes32 constant TYPE_HASH_EXECUTE_BOND_AS              =   keccak256( bytes(TYPE_STRING_EXECUTE_BOND_AS) );
 bytes32 constant TYPE_HASH_TOKEN_AMOUNT                 =   keccak256( "TokenAmount(address token,uint256 amount)" );
