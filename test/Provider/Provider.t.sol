@@ -5,12 +5,42 @@ import "forge-std/Test.sol";
 import { Provider, Forbidden, ProtocolAnnounced, Airdrop } from "@BondRoute/Provider.sol";
 import { NativeAmountMismatch } from "@BondRoute/User.sol";
 import { Invalid, ExecutionData } from "@BondRoute/Core.sol";
-import { IERC20, InsufficientFunding, TokenAmount, BondContext } from "@BondRouteProtected/BondRouteProtected.sol";
+import { IERC20, InsufficientFunding, TokenAmount, BondContext, IBondRoute, IBondRouteProtected } from "@BondRouteProtected/BondRouteProtected.sol";
 import { BondStatus } from "@BondRoute/Definitions.sol";
 import { MockERC20 } from "@test/mocks/MockERC20.sol";
-import { MockProtocol } from "@test/mocks/MockProtocol.sol";
+import { FundingTransfer } from "@test/mocks/MockProtocol.sol";
 import { HashLib } from "@BondRoute/HashLib.sol";
 import { MAX_MESSAGE_LENGTH } from "@BondRoute/Definitions.sol";
+
+struct TransientExecutionState {
+    uint256 context_hash;
+    uint256 held_stake;
+    uint256 held_msg_value;
+}
+
+/**
+ * @title FundingCaller
+ * @notice Stands in for the protocol being executed: calls `transfer_funding()` in sequence and keeps its context in sync
+ *         between calls, as a real integrator does.
+ */
+contract FundingCaller {
+
+    function transfer_fundings( IBondRoute bond_route, FundingTransfer[] calldata transfers, BondContext memory context )
+    external returns ( uint256[] memory updated_indexes, uint256[] memory new_available_amounts )
+    {
+        updated_indexes        =  new uint256[]( transfers.length );
+        new_available_amounts  =  new uint256[]( transfers.length );
+
+        for(  uint256 i = 0  ;  i < transfers.length  ;  i = i + 1  )
+        {
+            ( uint256 updated_index, uint256 new_available )  =  bond_route.transfer_funding( transfers[ i ].to, transfers[ i ].token, transfers[ i ].amount, context );
+            context.fundings[ updated_index ].amount  =  new_available;
+
+            updated_indexes[ i ]        =  updated_index;
+            new_available_amounts[ i ]  =  new_available;
+        }
+    }
+}
 
 contract ProviderHarness is Provider {
 
@@ -31,34 +61,35 @@ contract ProviderHarness is Provider {
         return HashLib.calc_commitment_hash( user, address(this), execution_data );
     }
 
-    function exposed_get_context_hash() external view returns ( uint256 )
+    // *NOTE*  -  Transient storage lives for a single transaction, and forge runs each top-level test call as its own transaction
+    //            (isolate mode). Mirrors the window `Core` opens around the protocol call: seeds the transient state, lets the
+    //            protocol call `transfer_funding()`, then reports the state left behind - all within one call.
+    function exposed_run_execution_window( address protocol, bytes calldata protocol_call, TransientExecutionState calldata initial_state )
+    external returns ( bytes memory protocol_output, TransientExecutionState memory final_state )
     {
-        return __transient__context_hash;
-    }
+        __transient__context_hash    =  initial_state.context_hash;
+        __transient__held_stake      =  initial_state.held_stake;
+        __transient__held_msg_value  =  initial_state.held_msg_value;
 
-    function exposed_set_context_hash( uint256 value ) external
-    {
-        __transient__context_hash  =  value;
-    }
+        bool did_call_succeed;
+        ( did_call_succeed, protocol_output )  =  protocol.call( protocol_call );
+        if(  did_call_succeed == false  )
+        {
+            assembly ("memory-safe")
+            {
+                revert( add( protocol_output, 0x20 ), mload( protocol_output ) )
+            }
+        }
 
-    function exposed_get_held_stake() external view returns ( uint256 )
-    {
-        return __transient__held_stake;
-    }
+        final_state  =  TransientExecutionState({
+            context_hash:    __transient__context_hash,
+            held_stake:      __transient__held_stake,
+            held_msg_value:  __transient__held_msg_value
+        });
 
-    function exposed_set_held_stake( uint256 value ) external
-    {
-        __transient__held_stake  =  value;
-    }
-
-    function exposed_get_held_msg_value() external view returns ( uint256 )
-    {
-        return __transient__held_msg_value;
-    }
-
-    function exposed_set_held_msg_value( uint256 value ) external
-    {
-        __transient__held_msg_value  =  value;
+        __transient__context_hash    =  0;
+        __transient__held_stake      =  0;
+        __transient__held_msg_value  =  0;
     }
 
     function exposed_set_collector( address collector ) external
@@ -70,7 +101,7 @@ contract ProviderHarness is Provider {
 contract ProviderTest is Test {
 
     ProviderHarness public provider_harness;
-    MockProtocol public mock_protocol;
+    FundingCaller public funding_caller;
     MockERC20 public usdc;
     MockERC20 public dai;
     MockERC20 public weth;
@@ -83,7 +114,7 @@ contract ProviderTest is Test {
     {
         provider_harness  =  new ProviderHarness();
         provider_harness.exposed_set_collector( COLLECTOR );
-        mock_protocol     =  new MockProtocol();
+        funding_caller    =  new FundingCaller();
         usdc              =  new MockERC20( "USDC", "USDC" );
         dai               =  new MockERC20( "DAI", "DAI" );
         weth              =  new MockERC20( "WETH", "WETH" );
@@ -252,6 +283,54 @@ contract ProviderTest is Test {
     }
 
 
+    // ━━━━  TRANSFER_FUNDING HELPERS  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+    function _calc_context_hash( BondContext memory context ) internal view returns ( uint256 )
+    {
+        return HashLib.calc_context_hash( IBondRouteProtected(address(funding_caller)), context );
+    }
+
+    function _single_transfer( address to, IERC20 token, uint256 amount ) internal pure returns ( FundingTransfer[] memory transfers )
+    {
+        transfers  =  new FundingTransfer[](1);
+        transfers[ 0 ]  =  FundingTransfer({ to: to, token: token, amount: amount });
+    }
+
+    function _encode_transfer_fundings_call( FundingTransfer[] memory transfers, BondContext memory context ) internal view returns ( bytes memory )
+    {
+        return abi.encodeCall( FundingCaller.transfer_fundings, ( IBondRoute(address(provider_harness)), transfers, context ) );
+    }
+
+    function _run_transfers( BondContext memory context, uint256 held_stake, uint256 held_msg_value, FundingTransfer[] memory transfers )
+    internal returns ( uint256[] memory updated_indexes, uint256[] memory new_available_amounts, TransientExecutionState memory final_state )
+    {
+        TransientExecutionState memory initial_state  =  TransientExecutionState({
+            context_hash:    _calc_context_hash( context ),
+            held_stake:      held_stake,
+            held_msg_value:  held_msg_value
+        });
+
+        bytes memory protocol_output;
+        ( protocol_output, final_state )  =  provider_harness.exposed_run_execution_window( address(funding_caller), _encode_transfer_fundings_call( transfers, context ), initial_state );
+        ( updated_indexes, new_available_amounts )  =  abi.decode( protocol_output, (uint256[], uint256[]) );
+    }
+
+    function _run_single_transfer( BondContext memory context, uint256 held_stake, uint256 held_msg_value, address to, IERC20 token, uint256 amount )
+    internal returns ( uint256 updated_index, uint256 new_available, TransientExecutionState memory final_state )
+    {
+        ( uint256[] memory updated_indexes, uint256[] memory new_available_amounts, TransientExecutionState memory state )  =  _run_transfers( context, held_stake, held_msg_value, _single_transfer( to, token, amount ) );
+        return ( updated_indexes[ 0 ], new_available_amounts[ 0 ], state );
+    }
+
+    /// @dev For revert tests: `vm.expectRevert` must directly precede the window call, so build its arguments beforehand.
+    function _window_arguments( uint256 context_hash, BondContext memory context, address to, IERC20 token, uint256 amount )
+    internal view returns ( bytes memory protocol_call, TransientExecutionState memory initial_state )
+    {
+        protocol_call  =  _encode_transfer_fundings_call( _single_transfer( to, token, amount ), context );
+        initial_state  =  TransientExecutionState({ context_hash: context_hash, held_stake: 0, held_msg_value: 0 });
+    }
+
+
     // ━━━━  TRANSFER_FUNDING TESTS: BASIC ERC20  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
     function test_transfer_funding_pulls_erc20_from_user() public
@@ -267,13 +346,10 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-
         uint256 user_balance_before      =  usdc.balanceOf( USER );
         uint256 recipient_balance_before =  usdc.balanceOf( RECIPIENT );
 
-        vm.prank( address(mock_protocol) );
-        ( uint256 updated_index, uint256 new_available )  =  provider_harness.transfer_funding( RECIPIENT, usdc, 1000e6, context );
+        ( uint256 updated_index, uint256 new_available, )  =  _run_single_transfer( context, 0, 0, RECIPIENT, usdc, 1000e6 );
 
         assertEq( updated_index, 0, "Should return index 0" );
         assertEq( new_available, 0, "Should deplete funding" );
@@ -294,18 +370,15 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        uint256 initial_hash  =  HashLib.calc_context_hash( mock_protocol, context );
-        provider_harness.exposed_set_context_hash( initial_hash );
+        uint256 initial_hash  =  _calc_context_hash( context );
 
-        vm.prank( address(mock_protocol) );
-        ( uint256 updated_index, uint256 new_available )  =  provider_harness.transfer_funding( RECIPIENT, usdc, 1000e6, context );
+        ( uint256 updated_index, uint256 new_available, TransientExecutionState memory final_state )  =  _run_single_transfer( context, 0, 0, RECIPIENT, usdc, 1000e6 );
 
         context.fundings[ updated_index ].amount  =  new_available;
-        uint256 expected_new_hash  =  HashLib.calc_context_hash( mock_protocol, context );
-        uint256 actual_new_hash    =  provider_harness.exposed_get_context_hash();
+        uint256 expected_new_hash  =  _calc_context_hash( context );
 
-        assertEq( actual_new_hash, expected_new_hash, "Should update context hash" );
-        assertTrue( actual_new_hash != initial_hash, "Hash should change" );
+        assertEq( final_state.context_hash, expected_new_hash, "Should update context hash" );
+        assertTrue( final_state.context_hash != initial_hash, "Hash should change" );
     }
 
     function test_transfer_funding_returns_updated_amounts() public
@@ -321,10 +394,7 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-
-        vm.prank( address(mock_protocol) );
-        ( uint256 updated_index, uint256 new_available )  =  provider_harness.transfer_funding( RECIPIENT, usdc, 600e6, context );
+        ( uint256 updated_index, uint256 new_available, )  =  _run_single_transfer( context, 0, 0, RECIPIENT, usdc, 600e6 );
 
         assertEq( updated_index, 0, "Should return correct index" );
         assertEq( new_available, 400e6, "Should return remaining amount" );
@@ -346,18 +416,14 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_stake( 100e6 );
-
         uint256 user_balance_before      =  usdc.balanceOf( USER );
         uint256 recipient_balance_before =  usdc.balanceOf( RECIPIENT );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, usdc, 1000e6, context );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 100e6, 0, RECIPIENT, usdc, 1000e6 );
 
         assertEq( usdc.balanceOf( USER ), user_balance_before - 900e6, "Should pull 900 from user" );
         assertEq( usdc.balanceOf( RECIPIENT ), recipient_balance_before + 1000e6, "Should transfer full 1000 to recipient" );
-        assertEq( provider_harness.exposed_get_held_stake(), 0, "Should consume all stake" );
+        assertEq( final_state.held_stake, 0, "Should consume all stake" );
     }
 
     function test_transfer_funding_erc20_with_matching_stake() public
@@ -373,16 +439,12 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_stake( 1000e6 );
-
         uint256 user_balance_before  =  usdc.balanceOf( USER );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, usdc, 500e6, context );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 1000e6, 0, RECIPIENT, usdc, 500e6 );
 
         assertEq( usdc.balanceOf( USER ), user_balance_before, "Should not pull from user" );
-        assertEq( provider_harness.exposed_get_held_stake(), 500e6, "Should leave 500 in stake" );
+        assertEq( final_state.held_stake, 500e6, "Should leave 500 in stake" );
     }
 
     function test_transfer_funding_partial_from_stake_partial_from_user() public
@@ -398,16 +460,12 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_stake( 300e6 );
-
         uint256 user_balance_before  =  usdc.balanceOf( USER );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, usdc, 1000e6, context );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 300e6, 0, RECIPIENT, usdc, 1000e6 );
 
         assertEq( usdc.balanceOf( USER ), user_balance_before - 700e6, "Should pull 700 from user" );
-        assertEq( provider_harness.exposed_get_held_stake(), 0, "Should consume all stake" );
+        assertEq( final_state.held_stake, 0, "Should consume all stake" );
     }
 
 
@@ -426,16 +484,12 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_msg_value( 1 ether );
-
         uint256 recipient_balance_before  =  RECIPIENT.balance;
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, IERC20(address(0)), 1 ether, context );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 0, 1 ether, RECIPIENT, IERC20(address(0)), 1 ether );
 
         assertEq( RECIPIENT.balance, recipient_balance_before + 1 ether, "Should transfer native to recipient" );
-        assertEq( provider_harness.exposed_get_held_msg_value(), 0, "Should consume all msg.value" );
+        assertEq( final_state.held_msg_value, 0, "Should consume all msg.value" );
     }
 
     function test_transfer_funding_native_with_native_stake() public
@@ -451,18 +505,13 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_stake( 1 ether );
-        provider_harness.exposed_set_held_msg_value( 1 ether );
-
         uint256 recipient_balance_before  =  RECIPIENT.balance;
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, IERC20(address(0)), 2 ether, context );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 1 ether, 1 ether, RECIPIENT, IERC20(address(0)), 2 ether );
 
         assertEq( RECIPIENT.balance, recipient_balance_before + 2 ether, "Should transfer full 2 ETH" );
-        assertEq( provider_harness.exposed_get_held_stake(), 0, "Should consume stake first" );
-        assertEq( provider_harness.exposed_get_held_msg_value(), 0, "Should consume msg.value" );
+        assertEq( final_state.held_stake, 0, "Should consume stake first" );
+        assertEq( final_state.held_msg_value, 0, "Should consume msg.value" );
     }
 
 
@@ -481,19 +530,14 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
+        FundingTransfer[] memory transfers  =  new FundingTransfer[](2);
+        transfers[ 0 ]  =  FundingTransfer({ to: RECIPIENT, token: usdc, amount: 400e6 });
+        transfers[ 1 ]  =  FundingTransfer({ to: RECIPIENT, token: usdc, amount: 300e6 });
 
-        vm.startPrank( address(mock_protocol) );
+        ( , uint256[] memory new_available_amounts, )  =  _run_transfers( context, 0, 0, transfers );
 
-        ( uint256 updated_index, uint256 new_available )  =  provider_harness.transfer_funding( RECIPIENT, usdc, 400e6, context );
-        context.fundings[ updated_index ].amount  =  new_available;
-
-        ( updated_index, new_available )  =  provider_harness.transfer_funding( RECIPIENT, usdc, 300e6, context );
-        context.fundings[ updated_index ].amount  =  new_available;
-
-        vm.stopPrank();
-
-        assertEq( new_available, 300e6, "Should have 300 remaining" );
+        assertEq( new_available_amounts[ 0 ], 600e6, "Should have 600 remaining after first call" );
+        assertEq( new_available_amounts[ 1 ], 300e6, "Should have 300 remaining" );
         assertEq( usdc.balanceOf( RECIPIENT ), 700e6, "Should transfer total 700" );
     }
 
@@ -510,10 +554,7 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-
-        vm.prank( address(mock_protocol) );
-        ( , uint256 new_available )  =  provider_harness.transfer_funding( RECIPIENT, usdc, 1000e6, context );
+        ( , uint256 new_available, )  =  _run_single_transfer( context, 0, 0, RECIPIENT, usdc, 1000e6 );
 
         assertEq( new_available, 0, "Should fully deplete funding" );
     }
@@ -534,13 +575,11 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( 0x1234 );
+        uint256 calculated_hash  =  _calc_context_hash( context );
+        ( bytes memory protocol_call, TransientExecutionState memory initial_state )  =  _window_arguments( 0x1234, context, RECIPIENT, usdc, 1000e6 );
 
-        uint256 calculated_hash  =  HashLib.calc_context_hash( mock_protocol, context );
-
-        vm.expectRevert( abi.encodeWithSelector( Forbidden.selector, address(mock_protocol), calculated_hash, 0x1234 ) );
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, usdc, 1000e6, context );
+        vm.expectRevert( abi.encodeWithSelector( Forbidden.selector, address(funding_caller), calculated_hash, 0x1234 ) );
+        provider_harness.exposed_run_execution_window( address(funding_caller), protocol_call, initial_state );
     }
 
     function test_transfer_funding_reverts_on_insufficient_funding() public
@@ -556,11 +595,10 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
+        ( bytes memory protocol_call, TransientExecutionState memory initial_state )  =  _window_arguments( _calc_context_hash( context ), context, RECIPIENT, usdc, 1500e6 );
 
         vm.expectRevert( abi.encodeWithSelector( InsufficientFunding.selector, address(usdc), 1000e6, 1500e6 ) );
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, usdc, 1500e6, context );
+        provider_harness.exposed_run_execution_window( address(funding_caller), protocol_call, initial_state );
     }
 
     function test_transfer_funding_reverts_on_token_not_in_fundings() public
@@ -576,11 +614,10 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
+        ( bytes memory protocol_call, TransientExecutionState memory initial_state )  =  _window_arguments( _calc_context_hash( context ), context, RECIPIENT, weth, 100e18 );
 
         vm.expectRevert( abi.encodeWithSelector( InsufficientFunding.selector, address(weth), 0, 100e18 ) );
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, weth, 100e18, context );
+        provider_harness.exposed_run_execution_window( address(funding_caller), protocol_call, initial_state );
     }
 
     function test_transfer_funding_reverts_on_zero_address() public
@@ -596,11 +633,10 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
+        ( bytes memory protocol_call, TransientExecutionState memory initial_state )  =  _window_arguments( _calc_context_hash( context ), context, address(0), usdc, 1000e6 );
 
         vm.expectRevert( abi.encodeWithSelector( Invalid.selector, "to", 0 ) );
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( address(0), usdc, 1000e6, context );
+        provider_harness.exposed_run_execution_window( address(funding_caller), protocol_call, initial_state );
     }
 
     function test_transfer_funding_zero_amount_returns_early() public
@@ -616,11 +652,8 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-
         // Transfer zero amount - should return early with original available amount.
-        vm.prank( address(mock_protocol) );
-        ( uint256 updated_index, uint256 new_available )  =  provider_harness.transfer_funding( RECIPIENT, usdc, 0, context );
+        ( uint256 updated_index, uint256 new_available, )  =  _run_single_transfer( context, 0, 0, RECIPIENT, usdc, 0 );
 
         assertEq( updated_index, 0, "Should return correct index" );
         assertEq( new_available, 1000e6, "Should return original available amount" );
@@ -642,13 +675,9 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_stake( 500e6 );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 500e6, 0, RECIPIENT, usdc, 300e6 );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, usdc, 300e6, context );
-
-        assertEq( provider_harness.exposed_get_held_stake(), 200e6, "Should update held stake" );
+        assertEq( final_state.held_stake, 200e6, "Should update held stake" );
     }
 
 
@@ -667,17 +696,13 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_stake( 1000e6 );
-
         uint256 user_balance_before  =  usdc.balanceOf( USER );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, usdc, 500e6, context );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 1000e6, 0, RECIPIENT, usdc, 500e6 );
 
         assertEq( usdc.balanceOf( USER ), user_balance_before, "Should not pull from user" );
         assertEq( usdc.balanceOf( RECIPIENT ), 500e6, "Should transfer 500 to recipient" );
-        assertEq( provider_harness.exposed_get_held_stake(), 500e6, "Should leave 500 stake for refund" );
+        assertEq( final_state.held_stake, 500e6, "Should leave 500 stake for refund" );
     }
 
     function test_transfer_funding_stake_less_than_funding_erc20() public
@@ -693,17 +718,13 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_stake( 200e6 );
-
         uint256 user_balance_before  =  usdc.balanceOf( USER );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, usdc, 1000e6, context );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 200e6, 0, RECIPIENT, usdc, 1000e6 );
 
         assertEq( usdc.balanceOf( USER ), user_balance_before - 800e6, "Should pull 800 from user" );
         assertEq( usdc.balanceOf( RECIPIENT ), 1000e6, "Should transfer full 1000 to recipient" );
-        assertEq( provider_harness.exposed_get_held_stake(), 0, "Should consume all stake" );
+        assertEq( final_state.held_stake, 0, "Should consume all stake" );
     }
 
     function test_transfer_funding_consumed_less_than_stake() public
@@ -719,13 +740,9 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_stake( 1000e6 );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 1000e6, 0, RECIPIENT, usdc, 300e6 );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, usdc, 300e6, context );
-
-        assertEq( provider_harness.exposed_get_held_stake(), 700e6, "Should leave 700 stake for refund" );
+        assertEq( final_state.held_stake, 700e6, "Should leave 700 stake for refund" );
     }
 
     function test_transfer_funding_consumed_greater_than_stake() public
@@ -741,16 +758,12 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_stake( 500e6 );
-
         uint256 user_balance_before  =  usdc.balanceOf( USER );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, usdc, 1500e6, context );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 500e6, 0, RECIPIENT, usdc, 1500e6 );
 
         assertEq( usdc.balanceOf( USER ), user_balance_before - 1000e6, "Should pull 1000 from user" );
-        assertEq( provider_harness.exposed_get_held_stake(), 0, "Should consume all stake" );
+        assertEq( final_state.held_stake, 0, "Should consume all stake" );
     }
 
     function test_transfer_funding_native_msg_value_fully_consumed() public
@@ -766,13 +779,9 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_msg_value( 1 ether );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 0, 1 ether, RECIPIENT, IERC20(address(0)), 1 ether );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, IERC20(address(0)), 1 ether, context );
-
-        assertEq( provider_harness.exposed_get_held_msg_value(), 0, "Should consume all msg.value" );
+        assertEq( final_state.held_msg_value, 0, "Should consume all msg.value" );
     }
 
     function test_transfer_funding_native_msg_value_partially_consumed() public
@@ -788,13 +797,9 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_msg_value( 2 ether );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 0, 2 ether, RECIPIENT, IERC20(address(0)), 0.8 ether );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, IERC20(address(0)), 0.8 ether, context );
-
-        assertEq( provider_harness.exposed_get_held_msg_value(), 1.2 ether, "Should leave 1.2 ETH for refund" );
+        assertEq( final_state.held_msg_value, 1.2 ether, "Should leave 1.2 ETH for refund" );
     }
 
     function test_transfer_funding_native_stake_greater_than_funding() public
@@ -810,13 +815,9 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_stake( 3 ether );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 3 ether, 0, RECIPIENT, IERC20(address(0)), 1 ether );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, IERC20(address(0)), 1 ether, context );
-
-        assertEq( provider_harness.exposed_get_held_stake(), 2 ether, "Should leave 2 ETH stake for refund" );
+        assertEq( final_state.held_stake, 2 ether, "Should leave 2 ETH stake for refund" );
         assertEq( RECIPIENT.balance, 1 ether, "Should transfer 1 ETH to recipient" );
     }
 
@@ -833,15 +834,10 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_stake( 1 ether );
-        provider_harness.exposed_set_held_msg_value( 2 ether );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 1 ether, 2 ether, RECIPIENT, IERC20(address(0)), 3 ether );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, IERC20(address(0)), 3 ether, context );
-
-        assertEq( provider_harness.exposed_get_held_stake(), 0, "Should consume all stake" );
-        assertEq( provider_harness.exposed_get_held_msg_value(), 0, "Should consume all msg.value" );
+        assertEq( final_state.held_stake, 0, "Should consume all stake" );
+        assertEq( final_state.held_msg_value, 0, "Should consume all msg.value" );
         assertEq( RECIPIENT.balance, 3 ether, "Should transfer 3 ETH to recipient" );
     }
 
@@ -858,15 +854,10 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-        provider_harness.exposed_set_held_stake( 2 ether );
-        provider_harness.exposed_set_held_msg_value( 3 ether );
+        ( , , TransientExecutionState memory final_state )  =  _run_single_transfer( context, 2 ether, 3 ether, RECIPIENT, IERC20(address(0)), 2.5 ether );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, IERC20(address(0)), 2.5 ether, context );
-
-        assertEq( provider_harness.exposed_get_held_stake(), 0, "Should consume all stake" );
-        assertEq( provider_harness.exposed_get_held_msg_value(), 2.5 ether, "Should leave 2.5 ETH msg.value for refund" );
+        assertEq( final_state.held_stake, 0, "Should consume all stake" );
+        assertEq( final_state.held_msg_value, 2.5 ether, "Should leave 2.5 ETH msg.value for refund" );
         assertEq( RECIPIENT.balance, 2.5 ether, "Should transfer 2.5 ETH to recipient" );
     }
 
@@ -886,8 +877,6 @@ contract ProviderTest is Test {
             creation_timestamp:   block.timestamp
         });
 
-        provider_harness.exposed_set_context_hash( HashLib.calc_context_hash( mock_protocol, context ) );
-
         bytes memory reentrancy_call  =  abi.encodeCall(
             provider_harness.transfer_funding,
             ( RECIPIENT, usdc, 100e6, context )
@@ -897,9 +886,9 @@ contract ProviderTest is Test {
         vm.prank( USER );
         usdc.approve( address(provider_harness), 1000e6 );
 
-        vm.prank( address(mock_protocol) );
-        provider_harness.transfer_funding( RECIPIENT, usdc, 300e6, context );
+        ( , uint256 new_available, )  =  _run_single_transfer( context, 0, 0, RECIPIENT, usdc, 300e6 );
 
+        assertEq( new_available, 700e6, "Outer transfer_funding should complete" );
         assertFalse( usdc.did_reentrancy_succeed(), "Reentrancy attack should fail - missing reentrancy guard!" );
     }
 }
